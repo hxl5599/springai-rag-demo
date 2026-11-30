@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SSE 流式测试页</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 32px 20px;
+      font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #f6f7f9; color: #1f2328;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    .sub { color: #6b7280; font-size: 13px; margin-bottom: 20px; }
+    .card {
+      background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
+      padding: 18px; margin-bottom: 16px;
+    }
+    label { font-size: 13px; color: #4b5563; display: block; margin-bottom: 6px; }
+    textarea {
+      width: 100%; min-height: 70px; padding: 10px 12px; font-size: 14px;
+      border: 1px solid #d1d5db; border-radius: 8px; resize: vertical;
+      font-family: inherit; outline: none;
+    }
+    textarea:focus { border-color: #6366f1; }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+    button {
+      padding: 9px 18px; font-size: 14px; border-radius: 8px; border: 1px solid #6366f1;
+      background: #6366f1; color: #fff; cursor: pointer;
+    }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.ghost { background: #fff; color: #6366f1; }
+    .stat { font-size: 12px; color: #6b7280; margin-left: auto; }
+    .stat b { color: #111827; font-variant-numeric: tabular-nums; }
+    #out {
+      min-height: 120px; white-space: pre-wrap; line-height: 1.7; font-size: 15px;
+      background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px;
+    }
+    .cursor::after { content: "▍"; color: #6366f1; animation: blink 1s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+    .hint { font-size: 12px; color: #9ca3af; margin-top: 10px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SSE 流式输出测试</h1>
+  <div class="sub">同一个问题，看模型一个字一个字往外吐 —— 这就是 ChatGPT 打字机效果的原理</div>
+
+  <div class="card">
+    <label for="q">你的问题</label>
+    <textarea id="q">用三句话解释什么是 RAG，每句话单独一行</textarea>
+    <div class="row">
+      <button id="send">开始提问</button>
+      <button id="stop" class="ghost" disabled>中断</button>
+      <span class="stat" id="stat">等待提问</span>
+    </div>
+    <div class="hint">打开 F12 → Network → 找到 chat/stream 这条请求，能看到它是 EventStream 类型、响应一直在增长。</div>
+  </div>
+
+  <div id="out" class="cursor"></div>
+</div>
+
+<script>
+  const qEl = document.getElementById('q');
+  const outEl = document.getElementById('out');
+  const statEl = document.getElementById('stat');
+  const sendBtn = document.getElementById('send');
+  const stopBtn = document.getElementById('stop');
+
+  let es = null;
+  let firstChunkAt = null;
+  let chunks = 0;
+  let startedAt = null;
+
+  function reset() {
+    if (es) { es.close(); es = null; }
+    outEl.textContent = '';
+    outEl.classList.add('cursor');
+    firstChunkAt = null;
+    chunks = 0;
+    startedAt = performance.now();
+  }
+
+  sendBtn.addEventListener('click', () => {
+    const q = qEl.value.trim();
+    if (!q) return;
+
+    reset();
+    sendBtn.disabled = true;
+    stopBtn.disabled = false;
+    statEl.innerHTML = '已连接，等待首个 token…';
+
+    const url = '/ai/chat/stream?q=' + encodeURIComponent(q);
+    es = new EventSource(url);
+
+    es.onmessage = (e) => {
+      if (firstChunkAt === null) {
+        firstChunkAt = performance.now();
+        const ttft = ((firstChunkAt - startedAt) / 1000).toFixed(2);
+        statEl.innerHTML = '首 token 到达：<b>' + ttft + ' s</b>　|　已收到 <b>0</b> 段';
+      }
+      chunks++;
+      outEl.textContent += e.data;
+      statEl.innerHTML = '首 token：<b>' + ((firstChunkAt - startedAt) / 1000).toFixed(2) +
+        ' s</b>　|　已收到 <b>' + chunks + '</b> 段';
+    };
+
+    es.onerror = () => {
+      // 正常结束时服务端会关闭连接，EventSource 也会触发 error，这里统一收尾
+      finish();
+    };
+  });
+
+  stopBtn.addEventListener('click', finish);
+
+  function finish() {
+    if (es) { es.close(); es = null; }
+    outEl.classList.remove('cursor');
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    if (startedAt !== null) {
+      const total = ((performance.now() - startedAt) / 1000).toFixed(2);
+      const ttft = firstChunkAt ? ((firstChunkAt - startedAt) / 1000).toFixed(2) : '—';
+      statEl.innerHTML = '完成　首 token <b>' + ttft + ' s</b>　总耗时 <b>' + total +
+        ' s</b>　共 <b>' + chunks + '</b> 段';
+    }
+  }
+</script>
+</body>
+</html>

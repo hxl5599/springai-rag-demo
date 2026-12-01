@@ -1,151 +1,181 @@
-# springai-demo · 第一个 AI 应用（Spring Boot + Spring AI）
+# Spring AI RAG Demo
 
-> 定位：从一次大模型调用，到聊天（SSE + 多轮记忆），再到 RAG（切片 + 检索 + 生成）。
+基于 Spring AI 的企业知识库问答服务：本地 `qwen3:4b` 生成 + `qwen3-embedding:0.6b` 向量化，
+**向量与 BM25 双通道混合检索**，用**余弦阈值**做「查不到就拒答」，并用 30 题标注集做回归评估。
 
-## 一、启动前必须做的事（只需一次）
+不依赖云服务、不花钱、不需要 API Key 即可完整跑通。
 
-### 1. 设置 API Key 环境变量
+## 关键指标
 
-`application.properties` 里写的是 `${DEEPSEEK_API_KEY}`，即**代码里没有 key，key 从环境变量读**。
+评估集 30 题（21 题有答案 / 9 题知识库中无答案），知识库 42 条，`topK=5`，阈值 0.50：
 
-打开 cmd，执行（把 `sk-xxxx` 换成你自己的 key）：
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| recall@1 | **0.81** | 21 题有答案中，正确条目排第 1 的比例 |
+| recall@3 | **1.00** | 正确条目进前 3 的比例 |
+| recall@5 | **1.00** | 正确条目进前 5 的比例 |
+| MRR | **0.881** | 首个正确条目的平均倒数排名（分母 21） |
+| 拒答准确率 | **0.778** | 9 题无答案中，正确拒答 7 题 |
 
-```
-setx DEEPSEEK_API_KEY "sk-xxxx"
-```
+生成环节本地 4B 模型较慢，`/ai/rag/ask` 单次 60–100 秒属正常，不是卡死。
 
-**执行完必须重开 IDEA**，否则读不到新变量。
+## 架构
 
-> 为什么用 setx 而不是写进配置文件：配置文件和代码一起传 GitHub 时，key 会跟着泄露。环境变量永远不会进代码库。
-
-### 2. 确认 JDK 是 17
-
-IDEA 里 `文件 → 项目结构 → SDK` 选 `17`（本机路径 `E:\学习软件\java`）。
-
-## 二、两种跑法
-
-| 方式 | 花费 | 前提 | 启动参数 |
-|---|---|---|---|
-| **DeepSeek 云端** | 约 0.001 元/次 | 配了 API Key、有余额 | 不加参数（默认） |
-| **本地 Ollama** | **0 元** | 本机 Ollama 已启动、有 qwen3:4b | `--spring.profiles.active=ollama` |
-
-IDEA 里点绿色三角前，在「运行配置」的 **VM 选项 / 程序实参** 里填：`--spring.profiles.active=ollama`
-
-## 三、验证
-
-启动后浏览器访问：
-
-```
-http://localhost:8080/ai/chat?q=你好，用一句话介绍你自己      # 聊天
-http://localhost:8080/ai/embed/demo                        # embedding 模型验收
-http://localhost:8080/ai/rag/ask?q=退款多久能到账            # RAG 闭环
+```mermaid
+flowchart LR
+    Q[用户问题] --> E["向量通道<br/>qwen3-embedding:0.6b<br/>1024 维余弦 topK"]
+    Q --> B["关键词通道<br/>BM25 倒排<br/>中文 bigram 滑窗"]
+    E --> N1[min-max 归一化]
+    B --> N2[min-max 归一化]
+    N1 --> F["融合排序<br/>0.7 × 向量 + 0.3 × BM25"]
+    N2 --> F
+    F --> T{"候选最大余弦 ≥ 0.50"}
+    T -->|否| X["拒答<br/>知识库无相关内容"]
+    T -->|是| P["拼装 prompt<br/>上下文 + [Knn] 引用编号"]
+    P --> L["qwen3:4b 生成"]
+    L --> A["带引用编号的回答"]
 ```
 
-三个都能返回正常结果 = **跑通**。
+关键点：**融合分只用于排序，拒答判定只看余弦**。这两个分数必须分开——理由见下节。
 
-> `/ai/rag/ask` 在本地 4B 模型上要 60–100 秒，不是卡住。
+## 快速开始
 
-## 四、代码结构
+### 1. 环境
 
-```
-src/main/java/com/hxl/springaidemo/
-├── SpringaiDemoApplication.java   ← 启动类（Initializr 生成）
-├── ChatController.java            ← 聊天：/ai/chat、/ai/chat/stream、多轮记忆
-├── EmbeddingService.java          ← 向量化唯一入口：embed / batchEmbed / cosine
-├── EmbeddingController.java       ← 看向量：/ai/embed、/ai/similarity、碰撞探针
-├── RagController.java             ← RAG：读知识库、切片、检索、问答闭环
-└── EvalController.java            ← 评估：25 条标注题、recall@k、阈值扫描
-src/main/resources/
-├── kb.txt                         ← 知识库，42 条，[Knn] 编号
-├── application.properties         ← 默认配置（走 DeepSeek 云端）
-└── application-ollama.properties  ← 本地 Ollama 配置（走本地模型）
+| 项 | 要求 |
+|---|---|
+| JDK | 17 |
+| Ollama | 已启动，且 pull 过 `qwen3:4b`（约 2.5 GB）与 `qwen3-embedding:0.6b`（约 639 MB） |
+
+```bash
+ollama pull qwen3:4b
+ollama pull qwen3-embedding:0.6b
 ```
 
-检索的唯一实现是 `RagController.retrieve()`。`/ai/rag/search` 和 `EvalController`
-都调它——**评估必须跑线上同一份检索代码**，另写一份测的就不是用户实际体验的东西。
+### 2. 启动
 
-`ChatController` 核心只有 3 行：
-
-```java
-chatClient.prompt().user(q).call().content();
+```bash
+./mvnw spring-boot:run
 ```
 
-`ChatClient` 是 Spring AI 的核心对象，`spring-ai-starter-model-deepseek` 会自动把它配好交给你。**换模型只改配置，不改这行代码** —— 这就是用框架而不是自己拼 HTTP 请求的价值。
+默认 profile 为 `ollama`（见 `application.properties` 第 7 行），无需任何 Key。
 
-## 五、RAG 部分（2026-11-26 加入）
+想改用 DeepSeek 云端：先 `setx DEEPSEEK_API_KEY "sk-xxxx"` 并重开终端，再调整 `spring.profiles.active`。Key 从环境变量读取，代码与配置文件里没有明文。
 
-### 接口清单
+### 3. 验证跑通
+
+```bash
+curl "http://localhost:8080/ai/rag/ask?q=退款多久能到账"
+```
+
+返回带 `引用` 字段的回答 = 跑通。浏览器打开 `http://localhost:8080/` 有内置调试页。
+
+### 4. 跑评估
+
+```bash
+curl "http://localhost:8080/ai/eval/run?topK=5"
+```
+
+改完检索逻辑后必跑，用于确认指标没有回退。
+
+## 接口
 
 | 接口 | 作用 |
 |---|---|
-| `GET /ai/embed?text=` | 单句向量：维度、前 5 个数、模长 |
-| `GET /ai/similarity?a=&b=` | 两句的余弦相似度 |
-| `GET /ai/embed/demo` | 四组对照验收（顺序 + 区分度） |
-| `GET /ai/embed/collision?a=&b=` | **碰撞探针**：换模型后必跑 |
-| `GET /ai/rag/chunks` | 看切片结果 |
-| `GET /ai/rag/search?q=&topK=` | 语义检索，返回 topK 与是否命中 |
-| `GET /ai/rag/ask?q=&topK=` | 完整闭环：检索 + prompt + 生成 + 引用 |
-| `GET /ai/eval/cases` | 列出评估集（25 条，含 5 条无答案） |
-| `GET /ai/eval/run?topK=5&limit=0` | 跑评估：recall@1/3/5、MRR、拒答准确率、逐条明细 |
-| `GET /ai/eval/sweep` | 阈值扫描：7 档阈值下的漏答 / 答对 / 误答对照 |
+| `GET /ai/chat?q=` | 单轮对话 |
+| `GET /ai/chat/stream?q=` | SSE 流式输出 |
+| `GET /ai/chat/memory` | 查看多轮记忆内容 |
+| `POST /ai/chat/reset` | 清空会话记忆 |
+| `GET /ai/embed?text=` | 单句向量：维度、前 5 维、模长 |
+| `GET /ai/similarity?a=&b=` | 两句余弦相似度 |
+| `GET /ai/embed/collision?a=&b=` | 碰撞探针：换 embedding 模型后必跑 |
+| `GET /ai/rag/chunks` | 查看切片结果 |
+| `GET /ai/rag/bm25?q=` | 单独看 BM25 通道打分 |
+| `GET /ai/rag/search?q=&topK=` | 混合检索，返回候选与是否命中 |
+| `GET /ai/rag/ask?q=&topK=` | 完整闭环：检索 → 阈值 → prompt → 生成 → 引用 |
+| `GET /ai/rag/rerank?q=` | LLM 重排实验接口（未接入主链路） |
+| `GET /ai/eval/cases` | 列出 30 题评估集 |
+| `GET /ai/eval/run?topK=5` | 跑评估：recall@k、MRR、拒答准确率、逐条明细 |
+| `GET /ai/eval/sweep` | 阈值扫描：多档阈值下的漏答 / 答对 / 误答 |
 
-### 当前模型：`qwen3-embedding:0.6b`（1024 维）
+## 设计取舍
 
-配置项在 `application-ollama.properties` 的 `ai.embed.model`。
+这一节记录「为什么不那样做」，比功能列表更能说明问题。
 
-**不要换回 `nomic-embed-text`。** 实测它对中文会静默失效 —— 「发票怎么开」和「快递到哪了」输出逐位相同的向量，余弦相似度 1.0，且不报任何错。原因是它的 tokenizer 是英文词表，同长度的纯中文句子被编码成同一串 UNK。
+### 为什么用混合检索，而不是纯向量
 
-排查经过与对照数据见 `F:\AI学习归档\2026-11-26\说明.md`。
+纯向量在「保修没有发票」这类**双关键词**问题上会漏：语义整体偏向「保修」，`发票` 这个必须命中的词被平均掉了。BM25 能精确匹配词项，两者互补。
 
-### 关键参数
+两个通道的分数不可直接相加——余弦落在 `[0,1]`，BM25 是无上界实数。所以各自 **min-max 归一化到 `[0,1]` 后再加权**。权重 `0.7 / 0.3` 是向量为主、关键词为辅；纯向量基线 recall@1 为 0.762，融合后 0.81。
 
-| 参数 | 值 | 位置 |
-|---|---|---|
-| 切片最大长度 | 300 字 | `RagController.MAX_LEN` |
-| 切片重叠 | 50 字 | `RagController.OVERLAP` |
-| 检索命中阈值 | 0.40 | `RagController.HIT_THRESHOLD` |
-| 判据噪声阈值 | 0.02 | `EmbeddingController.NOISE` |
+中文没有引入 jieba：用 **bigram 二字滑窗**切词，配合停用词表。42 条的小语料下，分词器带来的复杂度大于收益；停用词表（`需要 / 什么 / 怎么 / 可以 / 如何`…）是必需的，否则小语料里 IDF 方差过大，虚词会被算成强信号。
 
-阈值 0.40 的来历：实测 qwen3-embedding 的无关句得分稳定落在 0.275–0.346，命中正确时在 0.60–0.70。0.40 卡在两者之间，留了余量。
+### 为什么拒答看余弦，不看融合分
 
-### 评估结果（2026-11-28，42 条知识 / 25 题）
+融合分经过 min-max 归一化后是**相对当前候选集**的：排名第一的候选在向量通道归一化后接近 1，单项就贡献 0.7，恒高于 0.50 阈值，形同没有拒答。更根本的问题是，一个全是垃圾候选的查询，它的第一名同样会被拉到接近 1——归一化抹掉了「所有候选都很差」这个信息。
 
-```
-recall@1 = 0.80    recall@3 = 0.95    recall@5 = 1.00
-MRR = 0.879        拒答准确率 = 0.40
-```
+余弦是绝对量，可以直接和阈值比。所以 `Hit` 同时带 `score`（融合分，仅排序用）和 `cosine`（仅阈值用）两个字段，`/search`、`/ask`、评估统一取 `maxCosine(candidates)`——不是取第 1 名的余弦，而是取候选集中的**最大余弦**。
 
-三个已知问题，按严重程度：
+这个选择踩过一次坑：早期评估误用融合分做阈值，导致**拒答准确率归零，而 recall 反而上涨**，从指标上完全看不出异常。
 
-1. **拒答准确率只有 0.40** —— 5 条知识库外的问题有 3 条被放行。最严重的一条「会员积分怎么获取」top1 = 0.646，比好几条真命中还高（「客服几点下班」真命中才 0.571）。**这意味着不存在一个阈值能同时放行前者、拦住后者。**
-2. **同主题词扎堆导致区分度崩塌** —— 退货/发票/保修各 3 条，组内分差只有 0.01–0.03，排名接近随机。4 条没排第 1 的题全在这里。
-3. 相似度分数不能当质量指标 —— 11-26 已实测：`maxLen` 从 300 调到 80，分数升了，答案反而变窄。
+### 为什么砍掉 LLM 重排
 
-阈值扫描结论（`/ai/eval/sweep`）：**0.40 → 0.50 是纯赚**，误答从 3/5 降到 1/5，漏答仍为 0/20，答对数不变（16/20）。再往上到 0.60 就要付出 3 条真问题被误杀的代价，且挡不住那 1 条 0.646 的假答案。
+试过用 `qwen3:4b` 当 reranker 给候选打分（`RerankService`，输出格式用 `1|7` 而非 JSON——4B 输出 JSON 极易崩，用严格正则 + 宽松兜底双解析）。
 
-完整数据与诊断见 `F:\AI学习归档\2026-11-28\说明.md`。
+结论：**工程不可用**。
 
-### 知识库
+- **延迟**：单题 50–87 秒，30 题需 25–40 分钟。这个量级无法用于任何在线场景，也无法用于「改一次调一次参数」的调优循环。
+- **精度**：在「会员积分怎么获取」这类知识库外问题上，模型给出 5 分（满分 10），说明它缺乏「这条候选其实不相关」的判断力。
 
-`src/main/resources/kb.txt`，42 条，每条以 `[Knn]` 编号开头。改知识直接改这个文件，不用重新编译。
+正确做法是换专用 cross-encoder（如 `bge-reranker`），而不是让生成模型兼职。当前环境没有 Python 侧依赖，暂不引入。`RerankService` 与 `/ai/rag/rerank` 作为实验代码保留，未接入 `/ask` 主链路。
 
-编号是评估标注的锚点：标注写「答案在 K17」，不写「答案在第 23 个切片」——切片 id 会随 `maxLen` 变，编号不会。
+### 阈值 0.50 的来历
 
-## 六、踩过的坑（已修，别重复踩）
+实测 `qwen3-embedding:0.6b` 的无关句得分稳定落在 **0.275–0.346**，命中正确时在 **0.60–0.70**。
+
+阈值扫描结果（30 题口径）：`0.50` 与 `0.55` 表现完全相同（漏答 0 / 答对 17 / 误答 2）。选 `0.50` 是因为**两侧余量最均衡**——命中侧最低分 0.567，距阈值有 +0.067 余量；拒答侧最高分 0.472，距阈值有 −0.028 余量。再往上抬，真问题开始被误杀，而那 1 条假答案照样拦不住。
+
+## 评估方法
+
+评估必须跑**线上同一份检索代码**：`EvalController` 和 `/ai/rag/search` 都调用 `RagController.retrieve()`。另写一份测的就不是用户实际体验的东西。
+
+标注方式是「答案在 `K17`」而非「在第 23 个切片」——切片 id 会随 `MAX_LEN` 变化，知识条目编号不会。
+
+三个容易骗自己的地方，都已修正：
+
+1. **`expect` 必须写编号，不能写原文**。判命中靠 `K\d+` 正则抽取，写答案原文永远不命中。
+2. **MRR 分母用「有答案题数」，不能用「命中题数」**。用后者会让「题目越难数字越好看」——分母随失败同步缩小。
+3. **拒答类和召回类必须分开统计**。无答案题混进 recall 分母，会让召回率虚高。
+
+## 已知限制
+
+按严重程度排：
+
+1. **索引在内存里，重启即重建**。`List<float[]>` 全表遍历，42 条知识无感，上万条会慢到不可用。这是当前最大的工程短板。
+2. **同主题词扎堆导致区分度崩塌**。退货 / 发票 / 保修各 3 条，组内分差仅 0.01–0.03，排名接近随机。4 条没排第 1 的题全在这几组。多义项并存时改进排序的收益极低——候选本身就没法区分。
+3. **那 1 条假答案没法靠调阈值解决**。「会员积分怎么获取」top1 余弦 0.646，比部分真命中还高。不存在一个阈值能同时放行真命中、拦住它。
+4. **相似度分数不能当回答质量指标**。实测 `MAX_LEN` 从 300 调到 80，分数升了，但回答变窄、上下文丢失。
+5. **单机 4B 生成质量有限**。适合演示闭环，不适合真实业务回答。
+
+## 踩坑记录
 
 | 坑 | 现象 | 原因与解决 |
 |---|---|---|
-| Spring Boot 版本号 | `Non-resolvable parent POM: 4.1.2.RELEASE` | Initializr 生成的版本号带 `.RELEASE` 后缀，Maven 中央仓库里实际是 `4.1.2`。pom.xml 已改为 `4.1.2` |
-| 端口被占用 | 启动报 `Port 60713 was already in use` | 只有我的运行环境会注入 `SERVER__PORT` 变量，你自己在 IDEA 里跑不会遇到；真遇到就在 `application.properties` 里改 `server.port` |
-| 本地调用超时 | 第一次请求要 40 秒左右 | 4B 模型在 8G 内存机器上跑就是这个速度，属正常。等模型加载过一次后会快一些 |
-| 批量向量化报 `ReadTimeoutException` | `/ai/rag/chunks` 直接 500 | RestClient 默认走 Reactor Netty，读超时扛不住本地 CPU 算 8 片文本。已换 `SimpleClientHttpRequestFactory` 并给 5 分钟读超时 |
-| embedding 模型对中文失效 | 两句无关的话相似度 1.0，且不报错 | `nomic-embed-text` 是英文词表。换 `qwen3-embedding:0.6b`，换完先跑 `/ai/embed/collision` 确认不碰撞 |
-| 验收判据假阳性 | 「无关」比「相关」分高，`是否通过` 仍为 true | 旧判据只比了第 1 名和第 3 名（`near > far`），漏掉中间项。已改为完整顺序 + 区分度双条件 |
+| embedding 对中文静默失效 | 两句无关的话相似度 1.0，且不报任何错 | `nomic-embed-text` 是英文词表，同长度纯中文被编码成同一串 UNK。改用 `qwen3-embedding:0.6b`；换模型后先跑 `/ai/embed/collision` 确认不碰撞 |
+| 批量向量化 `ReadTimeoutException` | `/ai/rag/chunks` 直接 500 | RestClient 默认 Reactor Netty，读超时扛不住本地 CPU 算多片文本。改用 `SimpleClientHttpRequestFactory`，读超时设 5 分钟 |
+| 验收判据假阳性 | 「无关」比「相关」分高，`是否通过` 仍为 true | 旧判据只比第 1 名和第 3 名，漏掉中间项。改为完整顺序 + 区分度双条件 |
+| 拒答准确率归零但召回上涨 | 指标看起来「变好了」 | 阈值误用融合分。融合分恒高于阈值，形同没有拒答。改用余弦 |
+| 第 1 名余弦不是最大余弦 | 某题 K41 余弦 0.549 排第 1，K39 余弦 0.585 排第 2 | 融合分排序与余弦排序不一致。拒答判定改为取 `maxCosine` |
+| Spring Boot 版本号 | `Non-resolvable parent POM: 4.1.2.RELEASE` | Initializr 生成的版本带 `.RELEASE` 后缀，中央仓库实际是 `4.1.2` |
 
-## 七、下一步
+## Roadmap
 
-1. **接 pgvector**：把内存里的 `List<float[]>` 换成真表（现在重启就重建索引，且检索是全表遍历，1 万片时会慢到不能用）
-2. **rerank**：阈值曲线已证明调参到顶了，剩下那 1 条 0.646 的假答案只能靠交叉编码器重排解决
-3. **混合检索**：向量 + BM25，「保修没有发票」这类双关键词问题 BM25 会精确匹配
-4. 文档上传：PDF / Word 解析 → 切片 → 入库（现在知识库是 `kb.txt`）
-5. 前端展示引用片段，让 RAG 在界面上可见
+1. **接 pgvector**：内存索引换成真实向量表，解决重启重建与全表遍历问题（优先级最高）
+2. **专用 cross-encoder 重排**：替代 LLM 兼职重排，需引入 Python 侧推理服务
+3. **文档上传**：PDF / Word 解析 → 切片 → 入库，替代当前写死的 `kb.txt`
+4. **会话级多轮 RAG**：当前 `/ai/rag/ask` 是单轮，追问时的指代消解未处理
+5. **评估集扩充**：30 题规模偏小，同类问题的置信区间很宽
+
+## 技术栈
+
+Spring Boot 4.1.2 · Spring AI 2.0.1 · JDK 17 · Ollama（`qwen3:4b` + `qwen3-embedding:0.6b`）· Maven Wrapper

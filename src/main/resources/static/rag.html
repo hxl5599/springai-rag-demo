@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG 知识库问答</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 32px 20px; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #1f2328; }
+        .wrap { max-width: 760px; margin: 0 auto; }
+        h1 { font-size: 20px; margin: 0 0 6px; }
+        .sub { color: #6b7280; font-size: 13px; margin-bottom: 20px; }
+        .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+        textarea { width: 100%; min-height: 64px; padding: 10px 12px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 8px; font-family: inherit; outline: none; }
+        textarea:focus { border-color: #6366f1; }
+        .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+        button { padding: 9px 18px; font-size: 14px; border-radius: 8px; border: 1px solid #6366f1; background: #6366f1; color: #fff; cursor: pointer; }
+        button:disabled { opacity: .5; cursor: not-allowed; }
+        .stat { font-size: 12px; color: #6b7280; margin-left: auto; }
+        #answer { white-space: pre-wrap; line-height: 1.75; font-size: 15px; }
+        .ref { padding: 8px 0; border-top: 1px dashed #e5e7eb; font-size: 13px; color: #374151; }
+        .ref:first-child { border-top: none; }
+        .no { display: inline-block; min-width: 34px; color: #6366f1; font-weight: 600; }
+        .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+        .hit { background: #dcfce7; color: #166534; }
+        .miss { background: #fee2e2; color: #991b1b; }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <h1>RAG 知识库问答</h1>
+    <p class="sub">检索 → 阈值拒答 → 生成 → 引用溯源</p>
+
+    <div class="card">
+        <textarea id="q">退款多久能到账</textarea>
+        <div class="row">
+            <button id="ask">提问</button>
+            <span class="stat" id="stat"></span>
+        </div>
+    </div>
+
+    <div class="card" id="meta" hidden></div>
+    <div class="card" id="answer" hidden></div>
+    <div class="card" id="refs" hidden></div>
+</div>
+
+<script>
+    const $ = id => document.getElementById(id);
+
+$('ask').onclick = async () => {
+  const q = $('q').value.trim();
+  if (!q) return;
+
+  $('ask').disabled = true;
+  $('stat').textContent = '检索 + 生成中…本地 4B 需 60-100 秒，别刷新';
+  ['meta', 'answer', 'refs'].forEach(id => $(id).hidden = true);
+
+  const t0 = Date.now();
+  try {
+    const res = await fetch('/ai/rag/ask?q=' + encodeURIComponent(q) + '&topK=3');
+    const d = await res.json();
+    const hit = d['是否命中'];
+
+    $('meta').hidden = false;
+    $('meta').innerHTML =
+      `最高余弦 <b>${d['最高分']}</b>　` +
+      `<span class="badge ${hit ? 'hit' : 'miss'}">${hit ? '已命中' : '已拒答'}</span>　` +
+      `耗时 <b>${d['耗时毫秒'] || Date.now() - t0}</b> ms`;
+
+    $('answer').hidden = false;
+    $('answer').textContent = (d['回答'] || '').replace(/^#+\s*/gm, '').replace(/\*\*/g, '');
+
+    const refs = d['引用'] || [];
+    $('refs').hidden = false;
+    $('refs').innerHTML = refs.length
+      ? '<div style="font-size:14px;font-weight:600;margin-bottom:8px">引用来源</div>' +
+        refs.map(r => `<div class="ref"><span class="no">[${r['编号']}]</span>切片 #${r['切片id']}　余弦 <b>${r['相似度']}</b>　融合分 ${r['融合分']}</div>`).join('')
+      : '<span style="color:#6b7280;font-size:13px">本次为拒答，没有引用</span>';
+  } catch (e) {
+    $('answer').hidden = false;
+    $('answer').textContent = '请求失败：' + e.message;
+  } finally {
+    $('ask').disabled = false;
+    $('stat').textContent = '';
+  }
+};
+
+</script>
+</body>
+</html>
